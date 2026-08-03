@@ -204,6 +204,16 @@ class SWEBenchWrapperConfig(BaseResponsesAPIAgentConfig):
             "on PATH. Instances are reaped in run(); calling responses() directly leaks the instance."
         ),
     )
+    switchyard_trace_retention: Literal["keep_all", "delete_on_success"] = Field(
+        default="keep_all",
+        description=(
+            "Lifecycle of a rollout's capture directory after retrieval. 'delete_on_success' removes it "
+            "from the Ray task immediately after a clean trace was reconstructed and returned — the tokens' "
+            "purpose is fulfilled, and deleting at the source spreads the I/O across agent nodes instead of "
+            "a central sweep. Degraded/partial/error traces are always kept for diagnosis. Crash leftovers "
+            "are covered by sweep_switchyard_traces.py (age-based). Default keeps everything."
+        ),
+    )
     switchyard_spawn_host: Optional[str] = Field(
         default=None,
         description=(
@@ -2769,9 +2779,20 @@ async def _run_agent_with_switchyard(params: SWEBenchWrapperInstanceConfig) -> D
     finally:
         if process is not None:
             await _teardown_switchyard_process(process)
+    payload = _collect_switchyard_payload(params)
+    if (
+        payload is not None
+        and params.switchyard_trace_retention == "delete_on_success"
+        and payload.get("trace") is not None
+        and not payload.get("degraded")
+        and not payload.get("error")
+    ):
+        # Clean trace delivered: the capture dir's purpose is fulfilled. Deletion
+        # must never fail a rollout, and degraded/partial/error dirs are kept.
+        shutil.rmtree(params.persistent_dir / "switchyard_traces", ignore_errors=True)
     return {
         "report_file": str(report_file) if report_file else None,
-        "switchyard": _collect_switchyard_payload(params),
+        "switchyard": payload,
     }
 
 
