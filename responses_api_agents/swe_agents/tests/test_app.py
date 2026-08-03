@@ -3863,3 +3863,111 @@ class TestCollectSwitchyardPayloadPartial:
             assert trace.record_uuids == ["s-000"]
             with pytest.raises(SwitchyardTraceError, match="do not extend"):
                 reconstruct_switchyard_rollout(envelope, "s", conv, allow_partial=False)
+
+
+class TestTraceRetention:
+    """delete_on_success removes only clean capture dirs, from the task side."""
+
+    def _params(self, tmpdir: str, retention: str):
+        return _make_instance_config(
+            tmpdir,
+            switchyard_spawn_routing_profile="/tmp/profile.yaml",
+            agent_framework="opencode",
+            opencode_source="opencode",
+            switchyard_trace_retention=retention,
+        )
+
+    def _run(self, monkeypatch, params) -> Path:
+        """Drive the real task entry point with the agent stubbed; returns rl_log_dir."""
+        monkeypatch.setattr(swe_app, "_spawn_switchyard_local", AsyncMock(return_value=("http://n:1", MagicMock())))
+        monkeypatch.setattr(swe_app, "_teardown_switchyard_process", AsyncMock())
+        monkeypatch.setattr(SWEBenchWrapper, "_fetch_switchyard_max_model_len", AsyncMock(return_value=None))
+        monkeypatch.setattr(SWEBenchWrapper, "_build_agent_command", MagicMock())
+        monkeypatch.setattr(
+            swe_app.RunOpenHandsAgent, "process_single_datapoint", AsyncMock(return_value=Path("/tmp/r.json"))
+        )
+        import asyncio as _asyncio
+
+        _asyncio.run(swe_app._run_agent_with_switchyard(params))
+        return params.persistent_dir / "switchyard_traces"
+
+    def test_clean_success_deletes_capture_dir(self, monkeypatch) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            params = self._params(tmpdir, "delete_on_success")
+            rl = params.persistent_dir / "switchyard_traces"
+            history = [1, 2, 3]
+            for turn in range(2):
+                history = _write_full_record(rl, "ses_root", None, turn, history)
+            rl_log_dir = self._run(monkeypatch, params)
+            assert not rl_log_dir.exists()
+
+    def test_degraded_trace_is_kept(self, monkeypatch) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            params = self._params(tmpdir, "delete_on_success")
+            rl = params.persistent_dir / "switchyard_traces"
+            self.__class__._seed_two_roots(rl)
+            rl_log_dir = self._run(monkeypatch, params)
+            assert rl_log_dir.exists()  # compaction evidence preserved
+
+    def test_error_trace_is_kept(self, monkeypatch) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            params = self._params(tmpdir, "delete_on_success")
+            # In production the spawn creates the capture dir; the spawn is
+            # mocked here, so create it like the spawn would. No usable records
+            # -> payload error -> dir must be KEPT for diagnosis.
+            rl = params.persistent_dir / "switchyard_traces"
+            (rl / "sessions").mkdir(parents=True)
+            rl_log_dir = self._run(monkeypatch, params)
+            assert rl_log_dir.exists()
+
+    def test_default_keeps_everything(self, monkeypatch) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            params = self._params(tmpdir, "keep_all")
+            rl = params.persistent_dir / "switchyard_traces"
+            history = [1, 2, 3]
+            for turn in range(2):
+                history = _write_full_record(rl, "ses_root", None, turn, history)
+            rl_log_dir = self._run(monkeypatch, params)
+            assert rl_log_dir.exists()
+
+    @staticmethod
+    def _seed_two_roots(rl: Path) -> None:
+        history = [1, 2, 3]
+        for turn in range(2):
+            history = _write_full_record(rl, "ses_root", None, turn, history)
+        _write_full_record(rl, "ses_compacted", None, 0, [9, 9])
+
+
+class TestSweepSwitchyardTraces:
+    def test_sweep_deletes_old_keeps_new_and_protected(self, tmp_path: Path) -> None:
+        import os as _os
+        import time as _time
+
+        from swe_agents.sweep_switchyard_traces import sweep_switchyard_traces
+
+        old = tmp_path / "swebench_results_1111_old"
+        new = tmp_path / "swebench_results_2222_new"
+        prot = tmp_path / "swebench_results_3333_keeper"
+        for d in (old, new, prot):
+            d.mkdir()
+        stale = _time.time() - 80 * 3600
+        _os.utime(old, (stale, stale))
+        _os.utime(prot, (stale, stale))
+
+        deleted, kept = sweep_switchyard_traces(tmp_path, ttl_hours=48, protect=[prot.name])
+        assert deleted == [old.name]
+        assert sorted(kept) == sorted([new.name, prot.name])
+        assert not old.exists() and new.exists() and prot.exists()
+
+    def test_dry_run_deletes_nothing(self, tmp_path: Path) -> None:
+        import os as _os
+        import time as _time
+
+        from swe_agents.sweep_switchyard_traces import sweep_switchyard_traces
+
+        old = tmp_path / "swebench_results_1111_old"
+        old.mkdir()
+        stale = _time.time() - 80 * 3600
+        _os.utime(old, (stale, stale))
+        deleted, _ = sweep_switchyard_traces(tmp_path, ttl_hours=48, dry_run=True)
+        assert deleted == [old.name] and old.exists()
